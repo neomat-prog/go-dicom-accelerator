@@ -21,7 +21,6 @@ func fakeServer(t *testing.T) *fakestorage.Server {
 	return server
 }
 
-// obj builds a .dcm
 func obj(study, series, sop string) fakestorage.Object {
 	return fakestorage.Object{
 		ObjectAttrs: fakestorage.ObjectAttrs{

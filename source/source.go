@@ -51,7 +51,6 @@ type Source interface {
 	Instance(ctx context.Context, ref InstanceRef) (Response, error)
 }
 
-// Prober checks whether a backing DICOM source is reachable.
 type Prober interface {
 	Probe(ctx context.Context) error
 }

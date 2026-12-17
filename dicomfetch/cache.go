@@ -7,8 +7,7 @@ import (
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
 
-// instanceCache is an LRU cache bounded by total instance bytes. A maxBytes of
-// zero means unbounded.
+// instanceCache is an LRU cache. A maxBytes of zero means unbounded.
 type instanceCache struct {
 	mu       sync.Mutex
 	maxBytes int64
@@ -44,7 +43,7 @@ func (c *instanceCache) get(ref source.InstanceRef) (FetchedInstance, bool) {
 	if !ok {
 		return FetchedInstance{}, false
 	}
-	c.ll.MoveToFront(el) // recency update
+	c.ll.MoveToFront(el)
 	return *el.Value.(*FetchedInstance), true
 }
 

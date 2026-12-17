@@ -15,6 +15,8 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+const maxWarmingWindows = 16
+
 type Options struct {
 	MaxConcurrency int
 	BatchSize      int
@@ -28,7 +30,9 @@ type Fetcher struct {
 	Source  source.Source
 	Options Options
 
-	cache *instanceCache
+	cache   *instanceCache
+	flights flightGroup
+	warming errgroup.Group
 }
 
 type FetchedInstance struct {
@@ -48,7 +52,6 @@ func DefaultOptions() Options {
 	}
 }
 
-// Normalize clamps out-of-range options to usable values.
 func (o Options) Normalize() Options {
 	o.MaxConcurrency = max(o.MaxConcurrency, 1)
 	o.BatchSize = max(o.BatchSize, 0)
@@ -61,14 +64,15 @@ func (o Options) Normalize() Options {
 
 func New(src source.Source, options Options) *Fetcher {
 	opts := options.Normalize()
-	return &Fetcher{
+	f := &Fetcher{
 		Source:  src,
 		Options: opts,
 		cache:   newInstanceCache(opts.MaxCacheBytes),
 	}
+	f.warming.SetLimit(maxWarmingWindows)
+	return f
 }
 
-// CacheSize returns the number of cached instances.
 func (f *Fetcher) CacheSize() int {
 	if f == nil || f.cache == nil {
 		return 0
@@ -94,9 +98,6 @@ func (i FetchedInstance) Response() source.Response {
 
 // SelectWindow returns a copy of the refs around center, clamped to the bounds
 // of refs.
-//
-// For example, with ten refs, center 4, behind 2 and ahead 3, it returns the
-// refs at indexes 2 through 7.
 func SelectWindow(refs []source.InstanceRef, center, behind, ahead int) ([]source.InstanceRef, error) {
 	if len(refs) == 0 {
 		return nil, errors.New("refs cannot be empty")
@@ -120,6 +121,7 @@ func SelectWindow(refs []source.InstanceRef, center, behind, ahead int) ([]sourc
 	return slices.Clone(refs[start:end]), nil
 }
 
+// FetchInstance shares one download between concurrent calls for the same ref.
 func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (FetchedInstance, error) {
 	if f == nil {
 		return FetchedInstance{}, errors.New("fetcher cannot be nil")
@@ -131,6 +133,17 @@ func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (Fe
 
 	if got, ok := f.cache.get(ref); ok {
 		slog.InfoContext(ctx, "dicomfetch: cache hit", "sop", ref.SOPInstanceUID, "bytes", len(got.Data))
+		return got, nil
+	}
+
+	return f.flights.do(ctx, ref, func(ctx context.Context) (FetchedInstance, error) {
+		return f.download(ctx, ref)
+	})
+}
+
+func (f *Fetcher) download(ctx context.Context, ref source.InstanceRef) (FetchedInstance, error) {
+	// Another download may have finished after the caller checked the cache.
+	if got, ok := f.cache.get(ref); ok {
 		return got, nil
 	}
 
@@ -165,6 +178,41 @@ func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (Fe
 	return got, nil
 }
 
+// FetchAndWarm returns the instance at center, then warms the rest of its window
+// in the background. Warming outlives ctx and is skipped when too many windows
+// are in progress.
+func (f *Fetcher) FetchAndWarm(ctx context.Context, refs []source.InstanceRef, center int) (FetchedInstance, error) {
+	if f == nil {
+		return FetchedInstance{}, errors.New("dicomfetch: nil fetcher")
+	}
+
+	window, err := SelectWindow(refs, center, f.Options.WindowBehind, f.Options.WindowAhead)
+	if err != nil {
+		return FetchedInstance{}, err
+	}
+
+	requested := refs[center]
+	instance, err := f.FetchInstance(ctx, requested)
+	if err != nil {
+		return FetchedInstance{}, err
+	}
+
+	neighbors := slices.DeleteFunc(window, func(ref source.InstanceRef) bool { return ref == requested })
+	warmCtx := context.WithoutCancel(ctx)
+	started := f.warming.TryGo(func() error {
+		if _, _, err := f.WarmSeries(warmCtx, neighbors); err != nil {
+			slog.WarnContext(warmCtx, "dicomfetch: warm window", "sop", requested.SOPInstanceUID, "error", err)
+		}
+		return nil
+	})
+	if !started {
+		slog.WarnContext(ctx, "dicomfetch: warm window skipped, too many in progress", "sop", requested.SOPInstanceUID)
+	}
+
+	return instance, nil
+}
+
+// FetchWindow waits for the whole window and fails if any instance fails.
 func (f *Fetcher) FetchWindow(ctx context.Context, refs []source.InstanceRef, center int) ([]FetchedInstance, error) {
 	if f == nil {
 		return nil, errors.New("dicomfetch: nil fetcher")
@@ -204,9 +252,8 @@ func (f *Fetcher) FetchSeries(ctx context.Context, refs []source.InstanceRef) ([
 	return f.fetchRefs(ctx, refs, "series")
 }
 
-// WarmSeries fetches refs into cache and returns loaded bytes and completed
-// instance count. Individual failures do not stop the remaining fetches; they
-// are joined into the returned error. Canceling ctx stops scheduling new ones.
+// WarmSeries caches refs and returns the bytes loaded and instances completed.
+// It continues past individual failures and joins them into the returned error.
 func (f *Fetcher) WarmSeries(ctx context.Context, refs []source.InstanceRef) (int64, int, error) {
 	if f == nil {
 		return 0, 0, errors.New("dicomfetch: nil fetcher")
@@ -233,19 +280,18 @@ func (f *Fetcher) WarmSeries(ctx context.Context, refs []source.InstanceRef) (in
 			defer mu.Unlock()
 			if err != nil {
 				errs = append(errs, fmt.Errorf("warm instance %q: %w", ref.SOPInstanceUID, err))
-				return nil // keep warming the rest
+				return nil
 			}
 			bytesLoaded += int64(len(instance.Data))
 			completed++
 			return nil
 		})
 	}
-	_ = g.Wait() // failures are collected in errs
+	_ = g.Wait()
 
 	return bytesLoaded, completed, errors.Join(append(errs, stopped)...)
 }
 
-// ReadAllAndClose reads resp.Body and always closes it.
 func ReadAllAndClose(resp source.Response) ([]byte, error) {
 	if resp.Body == nil {
 		return nil, errors.New("dicomfetch: response body is nil")
@@ -255,8 +301,6 @@ func ReadAllAndClose(resp source.Response) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-// fetchRefs fetches refs concurrently, preserving order. The first failure
-// cancels the remaining fetches and is returned.
 func (f *Fetcher) fetchRefs(ctx context.Context, refs []source.InstanceRef, label string) ([]FetchedInstance, error) {
 	instances := make([]FetchedInstance, len(refs))
 
@@ -284,7 +328,7 @@ func (f *Fetcher) fetchRefs(ctx context.Context, refs []source.InstanceRef, labe
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
-	// The loop may have stopped early because the caller's context ended.
+	// The loop stops early without an error when ctx is canceled.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

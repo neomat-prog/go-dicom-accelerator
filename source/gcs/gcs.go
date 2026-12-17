@@ -114,7 +114,6 @@ func (s *Source) buildIndex(ctx context.Context) (*gcsIndex, error) {
 	return idx, nil
 }
 
-// Probe verifies that objects under the configured prefix can be listed.
 func (s *Source) Probe(ctx context.Context) error {
 	it := s.bucket.Objects(ctx, &storage.Query{Prefix: s.prefix})
 	if _, err := it.Next(); err != nil && err != iterator.Done {
@@ -123,7 +122,6 @@ func (s *Source) Probe(ctx context.Context) error {
 	return nil
 }
 
-// SeriesInstances lists instances matching studyUID and seriesUID.
 func (s *Source) SeriesInstances(ctx context.Context, studyUID, seriesUID string) ([]source.InstanceInfo, error) {
 	idx, err := s.loadIndex(ctx)
 	if err != nil {
@@ -146,7 +144,6 @@ func (s *Source) SeriesInstances(ctx context.Context, studyUID, seriesUID string
 	return instances, nil
 }
 
-// StudySeries groups GCS objects by study and series identifiers.
 func (s *Source) StudySeries(ctx context.Context, studyUID string) ([]source.SeriesInfo, error) {
 	idx, err := s.loadIndex(ctx)
 	if err != nil {
