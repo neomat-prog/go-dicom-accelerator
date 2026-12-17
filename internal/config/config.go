@@ -53,7 +53,7 @@ func Load(envPath string) (Config, error) {
 		envPath = defaultEnvFile
 	}
 
-	fileValues, _, err := readDotEnv(envPath)
+	fileValues, err := readDotEnv(envPath)
 	if err != nil {
 		return Config{}, err
 	}
@@ -148,7 +148,7 @@ func (c Config) Validate() error {
 }
 
 func configString(fileValues map[string]string, key string, fallback string) string {
-	value, _ := configValue(fileValues, key)
+	value := configValue(fileValues, key)
 	if value == "" {
 		return fallback
 	}
@@ -156,7 +156,7 @@ func configString(fileValues map[string]string, key string, fallback string) str
 }
 
 func configInt(fileValues map[string]string, key string, fallback int) (int, error) {
-	raw, _ := configValue(fileValues, key)
+	raw := configValue(fileValues, key)
 	if raw == "" {
 		return fallback, nil
 	}
@@ -169,7 +169,7 @@ func configInt(fileValues map[string]string, key string, fallback int) (int, err
 }
 
 func configInt64(fileValues map[string]string, key string, fallback int64) (int64, error) {
-	raw, _ := configValue(fileValues, key)
+	raw := configValue(fileValues, key)
 	if raw == "" {
 		return fallback, nil
 	}
@@ -182,7 +182,7 @@ func configInt64(fileValues map[string]string, key string, fallback int64) (int6
 }
 
 func configDuration(fileValues map[string]string, key string, fallback time.Duration) (time.Duration, error) {
-	raw, _ := configValue(fileValues, key)
+	raw := configValue(fileValues, key)
 	if raw == "" {
 		return fallback, nil
 	}
@@ -195,7 +195,7 @@ func configDuration(fileValues map[string]string, key string, fallback time.Dura
 }
 
 func configBool(fileValues map[string]string, key string, fallback bool) (bool, error) {
-	raw, _ := configValue(fileValues, key)
+	raw := configValue(fileValues, key)
 	if raw == "" {
 		return fallback, nil
 	}
@@ -207,26 +207,26 @@ func configBool(fileValues map[string]string, key string, fallback bool) (bool, 
 	return value, nil
 }
 
-func configValue(fileValues map[string]string, key string) (string, bool) {
+func configValue(fileValues map[string]string, key string) string {
 	raw := strings.TrimSpace(os.Getenv(key))
 	if raw != "" {
-		return raw, false
+		return raw
 	}
-	return strings.TrimSpace(fileValues[key]), true
+	return strings.TrimSpace(fileValues[key])
 }
 
-func readDotEnv(path string) (map[string]string, string, error) {
+func readDotEnv(path string) (map[string]string, error) {
 	resolvedPath, exists, err := resolveDotEnvPath(path)
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if !exists {
-		return map[string]string{}, "", nil
+		return nil, nil
 	}
 
 	file, err := os.Open(resolvedPath)
 	if err != nil {
-		return nil, "", fmt.Errorf("open %s: %w", resolvedPath, err)
+		return nil, fmt.Errorf("open %s: %w", resolvedPath, err)
 	}
 	defer file.Close()
 
@@ -241,12 +241,12 @@ func readDotEnv(path string) (map[string]string, string, error) {
 
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
-			return nil, "", fmt.Errorf("invalid .env line: %q", line)
+			return nil, fmt.Errorf("invalid .env line: %q", line)
 		}
 
 		key = strings.TrimSpace(strings.TrimPrefix(key, "export "))
 		if key == "" {
-			return nil, "", fmt.Errorf("invalid .env line: %q", line)
+			return nil, fmt.Errorf("invalid .env line: %q", line)
 		}
 
 		value = strings.Trim(strings.TrimSpace(value), `"'`)
@@ -254,10 +254,10 @@ func readDotEnv(path string) (map[string]string, string, error) {
 	}
 
 	if err := scanner.Err(); err != nil {
-		return nil, "", fmt.Errorf("read %s: %w", resolvedPath, err)
+		return nil, fmt.Errorf("read %s: %w", resolvedPath, err)
 	}
 
-	return values, filepath.Dir(resolvedPath), nil
+	return values, nil
 }
 
 func resolveDotEnvPath(path string) (string, bool, error) {

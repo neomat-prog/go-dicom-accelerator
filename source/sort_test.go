@@ -31,11 +31,6 @@ func TestSortInstanceInfos(t *testing.T) {
 			want: []string{"2.99999999999999999999999999999", "2.100000000000000000000000000000"},
 		},
 		{
-			name: "non-numeric components sort last",
-			in:   []InstanceInfo{uid("1a"), uid("10"), uid("2")},
-			want: []string{"2", "10", "1a"},
-		},
-		{
 			name: "instance number wins over UID",
 			in:   []InstanceInfo{uid("1.0"), numbered("1.1", 2), numbered("1.2", 1)},
 			want: []string{"1.2", "1.1", "1.0"},

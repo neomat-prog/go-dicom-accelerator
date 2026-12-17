@@ -160,7 +160,7 @@ func TestPrefetchRoutes_InvalidStudyAndUnknownJob(t *testing.T) {
 func TestPrefetchManager_DeleteCancelsRunningJob(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &blockingSource{prefetchTestSource: newPrefetchTestSource("1.2.840.10001", 4, 2)}
-		manager := NewPrefetchManager(src, dicomfetch.New(src, dicomfetch.Options{MaxConcurrency: 1}))
+		manager := NewPrefetchManager(src, dicomfetch.New(src, dicomfetch.Options{MaxConcurrency: 1, RequestTimeout: time.Minute}))
 		batches := 0
 		manager.onBatchStart = func(int, []source.SeriesInfo) { batches++ }
 
@@ -191,6 +191,8 @@ func TestPrefetchManager_DeleteCancelsRunningJob(t *testing.T) {
 		if _, err := manager.Status(job.JobID); !source.IsKind(err, source.ErrorKindNotFound) {
 			t.Fatalf("expected deleted job to be not found, got %v", err)
 		}
+
+		time.Sleep(2 * time.Minute) // let the in-flight download time out
 	})
 }
 
@@ -250,6 +252,31 @@ func TestInstanceRoute_RespondsBeforeNeighborsLoad(t *testing.T) {
 
 		time.Sleep(2 * time.Minute) // let the blocked neighbors time out
 	})
+}
+
+func TestStudiesRoute_StableOrder(t *testing.T) {
+	src := newPrefetchTestSource("1.2.1", 0, 0)
+	for _, studyUID := range []string{"1.2.3", "1.2.1", "1.2.5", "1.2.2", "1.2.4"} {
+		src.series = append(src.series, newPrefetchTestSource(studyUID, 1, 1).series...)
+	}
+
+	for range 20 {
+		w := httptest.NewRecorder()
+		studiesHandler(src)(w, httptest.NewRequest(http.MethodGet, "/studies", nil))
+
+		var studies []struct{ StudyInstanceUID string }
+		if err := json.NewDecoder(w.Body).Decode(&studies); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(studies) != 5 {
+			t.Fatalf("expected 5 studies, got %d", len(studies))
+		}
+		for i, study := range studies {
+			if want := "1.2." + string(rune('1'+i)); study.StudyInstanceUID != want {
+				t.Fatalf("study %d: got %q, want %q", i, study.StudyInstanceUID, want)
+			}
+		}
+	}
 }
 
 type blockingSource struct {

@@ -11,7 +11,6 @@ func NewMux(src source.Source, sourceType string, prober source.Prober, fetcher 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthHandler(sourceType, prober, fetcher))
 	mux.HandleFunc("GET /dicom", dicomHandler(src))
-	mux.HandleFunc("GET /dicom/metadata", dicomMetadataHandler(src))
 	return mux
 }
 

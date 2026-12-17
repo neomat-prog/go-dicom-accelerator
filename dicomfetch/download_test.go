@@ -59,24 +59,29 @@ func TestFetchInstance_SharesDownload(t *testing.T) {
 	})
 }
 
-func TestFetchInstance_CancelsAbandonedDownload(t *testing.T) {
+func TestFetchInstance_AbandonedDownloadTimesOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		src := &slowNeighborSource{delay: time.Minute}
-		fetcher := New(src, Options{})
+		src := &slowNeighborSource{delay: time.Hour}
+		fetcher := New(src, Options{RequestTimeout: time.Minute})
 		ref := testRefs(1)[0]
 
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
+		start := time.Now()
 		if _, err := fetcher.FetchInstance(ctx, ref); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected deadline exceeded, got %v", err)
 		}
-		time.Sleep(2 * time.Minute)
-		if src.callCount() != 0 || fetcher.CacheSize() != 0 {
-			t.Fatalf("expected abandoned download to stop")
+		if elapsed := time.Since(start); elapsed != time.Second {
+			t.Fatalf("caller waited %s past its own deadline", elapsed)
 		}
 
-		if _, err := fetcher.FetchInstance(t.Context(), ref); err != nil {
-			t.Fatalf("retry returned error: %v", err)
+		time.Sleep(2 * time.Minute)
+		start = time.Now()
+		if _, err := fetcher.FetchInstance(t.Context(), ref); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected retry to time out, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed != time.Minute {
+			t.Fatalf("expected retry to start a new download, returned after %s", elapsed)
 		}
 	})
 }

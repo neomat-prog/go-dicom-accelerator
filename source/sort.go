@@ -30,29 +30,8 @@ func SortInstanceInfos(instances []InstanceInfo) {
 }
 
 func compareUIDs(a, b string) int {
-	return cmp.Or(
-		slices.CompareFunc(strings.Split(a, "."), strings.Split(b, "."), compareUIDComponents),
-		cmp.Compare(a, b),
-	)
-}
-
-// compareUIDComponents compares digit strings because components can exceed 64
-// bits. Non-numeric components sort last.
-func compareUIDComponents(a, b string) int {
-	aNumeric, bNumeric := isDigits(a), isDigits(b)
-	switch {
-	case aNumeric && bNumeric:
-		a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+	return slices.CompareFunc(strings.Split(a, "."), strings.Split(b, "."), func(a, b string) int {
+		// Components have no leading zeros, so the longer number is larger.
 		return cmp.Or(cmp.Compare(len(a), len(b)), cmp.Compare(a, b))
-	case aNumeric:
-		return -1
-	case bNumeric:
-		return 1
-	default:
-		return cmp.Compare(a, b)
-	}
-}
-
-func isDigits(s string) bool {
-	return s != "" && strings.Trim(s, "0123456789") == ""
+	})
 }
