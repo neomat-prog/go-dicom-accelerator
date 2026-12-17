@@ -160,7 +160,7 @@ func TestPrefetchRoutes_InvalidStudyAndUnknownJob(t *testing.T) {
 func TestPrefetchManager_DeleteCancelsRunningJob(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &blockingSource{prefetchTestSource: newPrefetchTestSource("1.2.840.10001", 4, 2)}
-		manager := NewPrefetchManager(src, dicomfetch.New(src, dicomfetch.Options{MaxConcurrency: 1}))
+		manager := NewPrefetchManager(src, dicomfetch.New(src, dicomfetch.Options{MaxConcurrency: 1, RequestTimeout: time.Minute}))
 		batches := 0
 		manager.onBatchStart = func(int, []source.SeriesInfo) { batches++ }
 
@@ -191,6 +191,8 @@ func TestPrefetchManager_DeleteCancelsRunningJob(t *testing.T) {
 		if _, err := manager.Status(job.JobID); !source.IsKind(err, source.ErrorKindNotFound) {
 			t.Fatalf("expected deleted job to be not found, got %v", err)
 		}
+
+		time.Sleep(2 * time.Minute) // let the in-flight download time out
 	})
 }
 
