@@ -1,4 +1,4 @@
-package httpapi
+package server
 
 import (
 	"bytes"
@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/neomat-prog/go-dicom-gateway/dicomfetch"
@@ -156,6 +157,86 @@ func TestPrefetchRoutes_InvalidStudyAndUnknownJob(t *testing.T) {
 	}
 }
 
+func TestPrefetchManager_DeleteCancelsRunningJob(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := &blockingSource{prefetchTestSource: newPrefetchTestSource("1.2.840.10001", 4, 2)}
+		manager := NewPrefetchManager(src, dicomfetch.New(src, dicomfetch.Options{MaxConcurrency: 1}))
+		batches := 0
+		manager.onBatchStart = func(int, []source.SeriesInfo) { batches++ }
+
+		// Ending the request must not end the job it started.
+		reqCtx, endRequest := context.WithCancel(t.Context())
+		job, err := manager.Start(reqCtx, "1.2.840.10001", PrefetchRequest{SeriesBatchSize: 1})
+		if err != nil {
+			t.Fatalf("Start returned error: %v", err)
+		}
+		endRequest()
+		synctest.Wait()
+
+		got, err := manager.Status(job.JobID)
+		if err != nil {
+			t.Fatalf("Status returned error: %v", err)
+		}
+		if got.Status != PrefetchStatusRunning {
+			t.Fatalf("expected job to outlive its request, got status %q", got.Status)
+		}
+
+		if err := manager.Delete(job.JobID); err != nil {
+			t.Fatalf("Delete returned error: %v", err)
+		}
+		synctest.Wait()
+
+		if batches != 1 {
+			t.Fatalf("expected no batches after cancellation, got %d total", batches)
+		}
+		if _, err := manager.Status(job.JobID); !source.IsKind(err, source.ErrorKindNotFound) {
+			t.Fatalf("expected deleted job to be not found, got %v", err)
+		}
+	})
+}
+
+func TestPrefetchManager_SweepsExpiredJobs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := newPrefetchTestSource("1.2.840.10001", 1, 1)
+		manager := NewPrefetchManager(src, dicomfetch.New(src, dicomfetch.Options{}))
+		start := func() string {
+			t.Helper()
+			job, err := manager.Start(t.Context(), "1.2.840.10001", PrefetchRequest{})
+			if err != nil {
+				t.Fatalf("Start returned error: %v", err)
+			}
+			synctest.Wait()
+			return job.JobID
+		}
+
+		expired := start()
+		time.Sleep(defaultJobTTL)
+		recent := start()
+		if _, err := manager.Status(expired); err != nil {
+			t.Fatalf("expected job to be kept until its TTL passes, got %v", err)
+		}
+
+		time.Sleep(time.Second)
+		start()
+		if _, err := manager.Status(expired); !source.IsKind(err, source.ErrorKindNotFound) {
+			t.Fatalf("expected expired job to be swept, got %v", err)
+		}
+		if _, err := manager.Status(recent); err != nil {
+			t.Fatalf("expected recent job to be kept, got %v", err)
+		}
+	})
+}
+
+// blockingSource blocks every instance fetch until its context ends.
+type blockingSource struct {
+	*prefetchTestSource
+}
+
+func (s *blockingSource) Instance(ctx context.Context, _ source.InstanceRef) (source.Response, error) {
+	<-ctx.Done()
+	return source.Response{}, ctx.Err()
+}
+
 type prefetchTestSource struct {
 	mu     sync.Mutex
 	series []source.SeriesInfo
@@ -196,11 +277,7 @@ func (s *prefetchTestSource) StudyMetadata(ctx context.Context, studyUID string)
 	}
 
 	ref := seriesList[0].Instances[0].Ref
-	return source.Metadata{
-		StudyInstanceUID:  ref.StudyInstanceUID,
-		SeriesInstanceUID: ref.SeriesInstanceUID,
-		SOPInstanceUID:    ref.SOPInstanceUID,
-	}, nil
+	return source.Metadata(ref), nil
 }
 
 func (s *prefetchTestSource) StudySeries(ctx context.Context, studyUID string) ([]source.SeriesInfo, error) {
@@ -256,7 +333,7 @@ func (s *prefetchTestSource) calledSeriesUIDs() map[string]bool {
 	return got
 }
 
-func waitForPrefetchStatus(t *testing.T, manager *PrefetchManager, jobID string, want string) PrefetchJob {
+func waitForPrefetchStatus(t *testing.T, manager *PrefetchManager, jobID string, want PrefetchStatus) PrefetchJob {
 	t.Helper()
 
 	deadline := time.Now().Add(2 * time.Second)
@@ -300,5 +377,7 @@ func assertInts(t *testing.T, got []int, want []int) {
 	}
 }
 
-var _ source.Source = (*prefetchTestSource)(nil)
-var _ source.StudyLister = (*prefetchTestSource)(nil)
+var (
+	_ source.Source      = (*prefetchTestSource)(nil)
+	_ source.StudyLister = (*prefetchTestSource)(nil)
+)

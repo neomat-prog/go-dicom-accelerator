@@ -1,33 +1,54 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
+	"os"
+	"os/signal"
+	"slices"
+	"syscall"
+	"time"
 
 	"github.com/neomat-prog/go-dicom-gateway/dicomfetch"
 	"github.com/neomat-prog/go-dicom-gateway/internal/config"
-	"github.com/neomat-prog/go-dicom-gateway/internal/httpapi"
+	"github.com/neomat-prog/go-dicom-gateway/internal/server"
 	"github.com/neomat-prog/go-dicom-gateway/source"
 	gcssource "github.com/neomat-prog/go-dicom-gateway/source/gcs"
 )
 
+// build version placeholder
 var version = "dev"
 
-func main() {
-	log.Printf("go-dicom-gateway version=%s", version)
+const (
+	readHeaderTimeout = 10 * time.Second
+	shutdownTimeout   = 15 * time.Second
+)
 
-	ctx := context.Background()
+func main() {
+	if err := run(); err != nil {
+		slog.Error("go-dicom-gateway stopped", "error", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	slog.Info("go-dicom-gateway", "version", version)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	cfg, err := config.Load(".env")
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	src, lister, prober, err := buildSource(cfg)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	fetcher := dicomfetch.New(src, dicomfetch.Options{
@@ -40,19 +61,35 @@ func main() {
 
 	if cfg.RunSmokeTest {
 		if err := runAcceleratorSmokeTest(ctx, lister, fetcher); err != nil {
-			log.Fatal(err)
+			return fmt.Errorf("smoke test: %w", err)
 		}
 	}
 
-	prefetcher := httpapi.NewPrefetchManager(lister, fetcher)
+	prefetcher := server.NewPrefetchManager(lister, fetcher)
 
-	server := &http.Server{
-		Addr:    cfg.ServerAddr,
-		Handler: httpapi.NewAcceleratedMux(src, cfg.SourceType, prober, lister, fetcher, prefetcher),
+	httpServer := &http.Server{
+		Addr:              cfg.ServerAddr,
+		Handler:           server.NewAcceleratedMux(src, cfg.SourceType, prober, lister, fetcher, prefetcher),
+		ReadHeaderTimeout: readHeaderTimeout,
 	}
+	// questionable ( regarding my pattern ) leave for now, check later
+	serveErr := make(chan error, 1)
+	go func() {
+		slog.Info("starting server", "addr", cfg.ServerAddr)
+		serveErr <- httpServer.ListenAndServe()
+	}()
 
-	log.Println("Starting server on", cfg.ServerAddr)
-	log.Fatal(server.ListenAndServe())
+	select {
+	case err := <-serveErr:
+		return err
+	case <-ctx.Done():
+	}
+	stop()
+
+	slog.Info("shutting down")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	return httpServer.Shutdown(shutdownCtx)
 }
 
 // buildSource creates the configured backend and returns the interfaces needed
@@ -79,12 +116,13 @@ func runAcceleratorSmokeTest(ctx context.Context, lister source.StudyLister, fet
 		return err
 	}
 
-	largest := seriesList[0]
-	for _, series := range seriesList[1:] {
-		if len(series.Instances) > len(largest.Instances) {
-			largest = series
-		}
+	if len(seriesList) == 0 {
+		return errors.New("no series found")
 	}
+
+	largest := slices.MaxFunc(seriesList, func(a, b source.SeriesInfo) int {
+		return cmp.Compare(len(a.Instances), len(b.Instances))
+	})
 
 	instances := largest.Instances
 
@@ -105,10 +143,8 @@ func runAcceleratorSmokeTest(ctx context.Context, lister source.StudyLister, fet
 		totalBytes += len(instance.Data)
 	}
 
-	log.Printf("Study discovery: series count=%d", len(seriesList))
-	log.Printf("Study discovery: largest series=%s instances=%d", largest.SeriesInstanceUID, len(instances))
-	log.Printf("Accelerator smoke test: center index=%d sop=%s", center, refs[center].SOPInstanceUID)
-	log.Printf("Accelerator smoke test: fetched window=%d instances bytes=%d", len(window), totalBytes)
+	slog.Info("study discovery", "series", len(seriesList), "largest", largest.SeriesInstanceUID, "instances", len(instances))
+	slog.Info("accelerator smoke test", "center", center, "sop", refs[center].SOPInstanceUID, "window", len(window), "bytes", totalBytes)
 
 	return nil
 }
