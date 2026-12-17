@@ -3,12 +3,13 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -16,43 +17,52 @@ import (
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
 
+// PrefetchStatus is the lifecycle state of a prefetch job.
+type PrefetchStatus string
+
 const (
-	PrefetchStatusRunning = "running"
-
-	PrefetchStatusCompleted = "completed"
-
-	PrefetchStatusFailed = "failed"
-
-	defaultSeriesBatchSize = 6
-
-	defaultJobTTL = 10 * time.Minute
+	PrefetchStatusRunning   PrefetchStatus = "running"
+	PrefetchStatusCompleted PrefetchStatus = "completed"
+	PrefetchStatusFailed    PrefetchStatus = "failed"
 )
 
-type PrefetchManager struct {
-	lister  source.StudyLister
-	fetcher *dicomfetch.Fetcher
+const (
+	defaultSeriesBatchSize = 6
+	defaultJobTTL          = 10 * time.Minute
+)
 
-	mu           sync.RWMutex
-	nextID       int
-	jobs         map[string]*PrefetchJob
-	cancels      map[string]context.CancelFunc
-	finished     map[string]time.Time
+// PrefetchManager runs and tracks background prefetch jobs.
+type PrefetchManager struct {
+	lister       source.StudyLister
+	fetcher      *dicomfetch.Fetcher
 	jobTTL       time.Duration
-	now          func() time.Time
-	onBatchStart func(batch int, series []source.SeriesInfo)
+	onBatchStart func(batch int, series []source.SeriesInfo) // test hook
+
+	mu     sync.RWMutex
+	nextID int
+	jobs   map[string]*trackedJob
 }
 
+// trackedJob is the manager's internal state for one job, guarded by
+// PrefetchManager.mu.
+type trackedJob struct {
+	PrefetchJob
+	cancel     context.CancelFunc
+	finishedAt time.Time // zero while running
+}
+
+// PrefetchJob is a snapshot of a prefetch job's progress.
 type PrefetchJob struct {
-	JobID              string   `json:"jobId"`
-	StudyInstanceUID   string   `json:"studyInstanceUID"`
-	Status             string   `json:"status"`
-	SeriesTotal        int      `json:"seriesTotal"`
-	SeriesCompleted    int      `json:"seriesCompleted"`
-	InstancesTotal     int      `json:"instancesTotal"`
-	InstancesCompleted int      `json:"instancesCompleted"`
-	BytesLoaded        int64    `json:"bytesLoaded"`
-	CurrentBatch       int      `json:"currentBatch"`
-	Errors             []string `json:"errors"`
+	JobID              string         `json:"jobId"`
+	StudyInstanceUID   string         `json:"studyInstanceUID"`
+	Status             PrefetchStatus `json:"status"`
+	SeriesTotal        int            `json:"seriesTotal"`
+	SeriesCompleted    int            `json:"seriesCompleted"`
+	InstancesTotal     int            `json:"instancesTotal"`
+	InstancesCompleted int            `json:"instancesCompleted"`
+	BytesLoaded        int64          `json:"bytesLoaded"`
+	CurrentBatch       int            `json:"currentBatch"`
+	Errors             []string       `json:"errors"`
 }
 
 type PrefetchRequest struct {
@@ -61,28 +71,18 @@ type PrefetchRequest struct {
 }
 
 type PrefetchStartResponse struct {
-	JobID     string `json:"jobId"`
-	Status    string `json:"status"`
-	StatusURL string `json:"statusUrl"`
+	JobID     string         `json:"jobId"`
+	Status    PrefetchStatus `json:"status"`
+	StatusURL string         `json:"statusUrl"`
 }
 
 func NewPrefetchManager(lister source.StudyLister, fetcher *dicomfetch.Fetcher) *PrefetchManager {
 	return &PrefetchManager{
-		lister:   lister,
-		fetcher:  fetcher,
-		jobs:     make(map[string]*PrefetchJob),
-		cancels:  make(map[string]context.CancelFunc),
-		finished: make(map[string]time.Time),
-		jobTTL:   defaultJobTTL,
-		now:      time.Now,
+		lister:  lister,
+		fetcher: fetcher,
+		jobTTL:  defaultJobTTL,
+		jobs:    make(map[string]*trackedJob),
 	}
-}
-
-func (m *PrefetchManager) clock() time.Time {
-	if m.now != nil {
-		return m.now()
-	}
-	return time.Now()
 }
 
 // Start creates a prefetch job for a study and starts it in the background.
@@ -106,26 +106,27 @@ func (m *PrefetchManager) Start(ctx context.Context, studyUID string, req Prefet
 		batchSize = defaultSeriesBatchSize
 	}
 
-	jobCtx, cancel := context.WithCancel(context.Background())
+	// The job outlives the request that started it.
+	jobCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.sweepLocked()
 
 	job := PrefetchJob{
-		JobID:            m.nextJobID(),
+		JobID:            m.nextJobIDLocked(),
 		StudyInstanceUID: studyUID,
 		Status:           PrefetchStatusRunning,
 		SeriesTotal:      len(selected),
 		InstancesTotal:   countInstances(selected),
 		CurrentBatch:     1,
 	}
-
-	m.mu.Lock()
-	m.sweepLocked()
-	m.jobs[job.JobID] = &job
-	m.cancels[job.JobID] = cancel
-	m.mu.Unlock()
+	m.jobs[job.JobID] = &trackedJob{PrefetchJob: job, cancel: cancel}
 
 	go m.run(jobCtx, job.JobID, selected, batchSize)
 
-	return clonePrefetchJob(job), nil
+	return job, nil
 }
 
 // Status returns a snapshot of one prefetch job.
@@ -133,28 +134,27 @@ func (m *PrefetchManager) Status(jobID string) (PrefetchJob, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	job := m.jobs[jobID]
-	if job == nil {
-		return PrefetchJob{}, source.Wrap(source.ErrorKindNotFound, fmt.Errorf("prefetch job %q not found", jobID))
+	job, ok := m.jobs[jobID]
+	if !ok {
+		return PrefetchJob{}, jobNotFound(jobID)
 	}
 
-	return clonePrefetchJob(*job), nil
+	snapshot := job.PrefetchJob
+	snapshot.Errors = slices.Clone(job.Errors)
+	return snapshot, nil
 }
 
 // Delete cancels and removes one tracked prefetch job.
 func (m *PrefetchManager) Delete(jobID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	job := m.jobs[jobID]
-	if job == nil {
-		return source.Wrap(source.ErrorKindNotFound, fmt.Errorf("prefetch job %q not found", jobID))
+
+	job, ok := m.jobs[jobID]
+	if !ok {
+		return jobNotFound(jobID)
 	}
-	if cancel := m.cancels[jobID]; cancel != nil {
-		cancel()
-	}
+	job.cancel()
 	delete(m.jobs, jobID)
-	delete(m.cancels, jobID)
-	delete(m.finished, jobID)
 	return nil
 }
 
@@ -163,17 +163,9 @@ func (m *PrefetchManager) sweepLocked() {
 	if m.jobTTL <= 0 {
 		return
 	}
-	cutoff := m.clock().Add(-m.jobTTL)
-	for id, at := range m.finished {
-		if at.Before(cutoff) {
-			if cancel := m.cancels[id]; cancel != nil {
-				cancel()
-			}
-			delete(m.jobs, id)
-			delete(m.cancels, id)
-			delete(m.finished, id)
-		}
-	}
+	maps.DeleteFunc(m.jobs, func(_ string, job *trackedJob) bool {
+		return !job.finishedAt.IsZero() && time.Since(job.finishedAt) > m.jobTTL
+	})
 }
 
 // prefetchHandler starts a background prefetch job for a study.
@@ -235,39 +227,28 @@ func prefetchDeleteHandler(manager *PrefetchManager) http.HandlerFunc {
 	}
 }
 
+// run prefetches seriesList batch by batch. batchSize must be positive.
 func (m *PrefetchManager) run(ctx context.Context, jobID string, seriesList []source.SeriesInfo, batchSize int) {
-	if batchSize <= 0 {
-		batchSize = len(seriesList)
-	}
+	defer m.finish(jobID)
 
-	for start := 0; start < len(seriesList); start += batchSize {
-		end := min(start+batchSize, len(seriesList))
+	batch := 0
+	for batchSeries := range slices.Chunk(seriesList, batchSize) {
+		if ctx.Err() != nil {
+			return
+		}
 
-		batchNumber := start/batchSize + 1
-		batchSeries := seriesList[start:end]
-
-		m.setCurrentBatch(jobID, batchNumber)
-		m.callBatchStart(batchNumber, batchSeries)
+		batch++
+		m.update(jobID, func(job *trackedJob) { job.CurrentBatch = batch })
+		if m.onBatchStart != nil {
+			m.onBatchStart(batch, slices.Clone(batchSeries))
+		}
 
 		var wg sync.WaitGroup
 		for _, series := range batchSeries {
-			wg.Go(func() {
-				m.prefetchSeries(ctx, jobID, series)
-			})
+			wg.Go(func() { m.prefetchSeries(ctx, jobID, series) })
 		}
 		wg.Wait()
 	}
-
-	m.finish(jobID)
-}
-
-func (m *PrefetchManager) callBatchStart(batch int, series []source.SeriesInfo) {
-	if m.onBatchStart == nil {
-		return
-	}
-
-	batchSeries := append([]source.SeriesInfo(nil), series...)
-	m.onBatchStart(batch, batchSeries)
 }
 
 func (m *PrefetchManager) prefetchSeries(ctx context.Context, jobID string, series source.SeriesInfo) {
@@ -275,73 +256,51 @@ func (m *PrefetchManager) prefetchSeries(ctx context.Context, jobID string, seri
 	for i, inst := range series.Instances {
 		refs[i] = inst.Ref
 	}
+
 	bytesLoaded, completed, err := m.fetcher.WarmSeries(ctx, refs)
-	if err != nil {
-		m.addError(jobID, fmt.Sprintf("series %s: %v", series.SeriesInstanceUID, err))
-	}
-	m.addSeriesProgress(jobID, completed, bytesLoaded)
+
+	m.update(jobID, func(job *trackedJob) {
+		job.SeriesCompleted++
+		job.InstancesCompleted += completed
+		job.BytesLoaded += bytesLoaded
+		if err != nil {
+			job.Errors = append(job.Errors, fmt.Sprintf("series %s: %v", series.SeriesInstanceUID, err))
+		}
+	})
 }
 
-func (m *PrefetchManager) nextJobID() string {
+// finish records the final status of a job and releases its context.
+func (m *PrefetchManager) finish(jobID string) {
+	m.update(jobID, func(job *trackedJob) {
+		job.cancel()
+		job.finishedAt = time.Now()
+		job.Status = PrefetchStatusCompleted
+		if len(job.Errors) > 0 {
+			job.Status = PrefetchStatusFailed
+		}
+	})
+}
+
+// update applies fn to a job under the lock. It is a no-op when the job has
+// been deleted.
+func (m *PrefetchManager) update(jobID string, fn func(*trackedJob)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if job, ok := m.jobs[jobID]; ok {
+		fn(job)
+	}
+}
+
+func (m *PrefetchManager) nextJobIDLocked() string {
 	m.nextID++
 	var b [6]byte
-	_, _ = rand.Read(b[:])
-	return fmt.Sprintf("prefetch-%d-%s", m.nextID, hex.EncodeToString(b[:]))
+	rand.Read(b[:]) // never returns an error
+	return fmt.Sprintf("prefetch-%d-%x", m.nextID, b)
 }
 
-func (m *PrefetchManager) setCurrentBatch(jobID string, batch int) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if job := m.jobs[jobID]; job != nil {
-		job.CurrentBatch = batch
-	}
-}
-
-func (m *PrefetchManager) addSeriesProgress(jobID string, instances int, bytesLoaded int64) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if job := m.jobs[jobID]; job != nil {
-		job.SeriesCompleted++
-		job.InstancesCompleted += instances
-		job.BytesLoaded += bytesLoaded
-	}
-}
-
-func (m *PrefetchManager) addError(jobID string, msg string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if job := m.jobs[jobID]; job != nil {
-		job.Errors = append(job.Errors, msg)
-	}
-}
-
-func (m *PrefetchManager) finish(jobID string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	job := m.jobs[jobID]
-	if job == nil {
-		return
-	}
-
-	if cancel := m.cancels[jobID]; cancel != nil {
-		cancel()
-		delete(m.cancels, jobID)
-	}
-
-	m.finished[jobID] = m.clock()
-
-	if len(job.Errors) > 0 {
-		job.Status = PrefetchStatusFailed
-		return
-	}
-	job.Status = PrefetchStatusCompleted
+func jobNotFound(jobID string) error {
+	return source.Wrap(source.ErrorKindNotFound, fmt.Errorf("prefetch job %q not found", jobID))
 }
 
 func readPrefetchRequest(body io.Reader) (PrefetchRequest, error) {
@@ -350,9 +309,7 @@ func readPrefetchRequest(body io.Reader) (PrefetchRequest, error) {
 		return req, nil
 	}
 
-	decoder := json.NewDecoder(body)
-	err := decoder.Decode(&req)
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err := json.NewDecoder(body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
 		return PrefetchRequest{}, err
 	}
 
@@ -387,9 +344,4 @@ func countInstances(seriesList []source.SeriesInfo) int {
 		total += len(series.Instances)
 	}
 	return total
-}
-
-func clonePrefetchJob(job PrefetchJob) PrefetchJob {
-	job.Errors = append([]string(nil), job.Errors...)
-	return job
 }
