@@ -118,13 +118,9 @@ export GCS_BUCKET = "my-bucket"
 OTHER_KEY = 'value'
 `)
 
-	values, envDir, err := readDotEnv(envPath)
+	values, err := readDotEnv(envPath)
 	if err != nil {
 		t.Fatalf("readDotEnv returned error: %v", err)
-	}
-
-	if envDir != root {
-		t.Fatalf("want envDir %q, got %q", root, envDir)
 	}
 
 	if values[gcsBucketKey] != "my-bucket" {
@@ -140,7 +136,7 @@ func TestReadDotEnv_ReturnsErrorForInvalidLine(t *testing.T) {
 	envPath := filepath.Join(t.TempDir(), ".env")
 	writeFile(t, envPath, "THIS_IS_NOT_VALID\n")
 
-	_, _, err := readDotEnv(envPath)
+	_, err := readDotEnv(envPath)
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
