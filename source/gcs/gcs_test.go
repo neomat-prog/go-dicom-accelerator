@@ -2,6 +2,11 @@ package gcs
 
 import (
 	"context"
+	"io"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,4 +138,73 @@ func TestStudySeries(t *testing.T) {
 	if !source.IsKind(err, source.ErrorKindNotFound) {
 		t.Errorf("missing study: got %v, want NotFound", err)
 	}
+}
+
+func TestInstance(t *testing.T) {
+	server := fakeServer(t)
+	server.CreateObject(obj("1.1", "2.1", "3.1"))
+
+	target, err := url.Parse(server.URL())
+	if err != nil {
+		t.Fatalf("parse server url: %v", err)
+	}
+	var requests atomic.Int32
+	proxy := httptest.NewServer(&httputil.ReverseProxy{Rewrite: func(r *httputil.ProxyRequest) {
+		requests.Add(1)
+		r.SetURL(target)
+		r.Out.Host = "storage.googleapis.com" // the fake server routes downloads by host
+	}})
+	t.Cleanup(proxy.Close)
+	t.Setenv("STORAGE_EMULATOR_HOST", proxy.URL)
+
+	src, err := New(t.Context(), testBucket, "dicom/")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ref := source.InstanceRef{StudyInstanceUID: "1.1", SeriesInstanceUID: "2.1", SOPInstanceUID: "3.1"}
+	resp, err := src.Instance(t.Context(), ref)
+	if err != nil {
+		t.Fatalf("Instance: %v", err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if string(data) != "fake" || resp.ContentLength != 4 {
+		t.Errorf("got %q with length %d, want \"fake\" with length 4", data, resp.ContentLength)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("one image took %d requests, want 1", got)
+	}
+
+	ref.SOPInstanceUID = "3.9"
+	if _, err := src.Instance(t.Context(), ref); !source.IsKind(err, source.ErrorKindNotFound) {
+		t.Errorf("missing instance: got %v, want NotFound", err)
+	}
+}
+
+func TestLoadIndex_SurvivesCanceledCaller(t *testing.T) {
+	server := fakeServer(t)
+	server.CreateObject(obj("1.1", "2.1", "3.1"))
+	src, err := New(t.Context(), testBucket, "dicom/")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _ = src.loadIndex(ctx)
+
+	for range 200 {
+		src.mu.RLock()
+		built := src.index != nil
+		src.mu.RUnlock()
+		if built {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("a canceled caller stopped the listing that other callers share")
 }

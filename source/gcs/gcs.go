@@ -2,6 +2,7 @@ package gcs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -15,6 +16,8 @@ import (
 
 // DefaultIndexTTL bounds how long the object index is reused before relist
 const DefaultIndexTTL = 30 * time.Second
+
+const indexTimeout = 5 * time.Minute
 
 type Source struct {
 	bucket *storage.BucketHandle
@@ -60,7 +63,11 @@ func (s *Source) loadIndex(ctx context.Context) (*gcsIndex, error) {
 		return idx, nil
 	}
 
-	v, err, _ := s.group.Do("index", func() (any, error) {
+	// Callers share the listing, so one leaving must not cancel it.
+	ch := s.group.DoChan("index", func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), indexTimeout)
+		defer cancel()
+
 		built, err := s.buildIndex(ctx)
 		if err != nil {
 			return nil, err
@@ -70,10 +77,16 @@ func (s *Source) loadIndex(ctx context.Context) (*gcsIndex, error) {
 		s.mu.Unlock()
 		return built, nil
 	})
-	if err != nil {
-		return nil, err
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*gcsIndex), nil
 	}
-	return v.(*gcsIndex), nil
 }
 
 func (s *Source) buildIndex(ctx context.Context) (*gcsIndex, error) {
@@ -116,7 +129,7 @@ func (s *Source) buildIndex(ctx context.Context) (*gcsIndex, error) {
 
 func (s *Source) Probe(ctx context.Context) error {
 	it := s.bucket.Objects(ctx, &storage.Query{Prefix: s.prefix})
-	if _, err := it.Next(); err != nil && err != iterator.Done {
+	if _, err := it.Next(); err != nil && !errors.Is(err, iterator.Done) {
 		return source.Wrap(source.ErrorKindUpstream, fmt.Errorf("gcs bucket not accessible: %w", err))
 	}
 	return nil
@@ -182,17 +195,11 @@ func (s *Source) Instance(ctx context.Context, ref source.InstanceRef) (source.R
 	}
 
 	name := s.objectName(ref)
-	obj := s.bucket.Object(name)
 
-	attrs, err := obj.Attrs(ctx)
-	if err == storage.ErrObjectNotExist {
+	reader, err := s.bucket.Object(name).NewReader(ctx)
+	if errors.Is(err, storage.ErrObjectNotExist) {
 		return source.Response{}, source.Wrap(source.ErrorKindNotFound, fmt.Errorf("instance not found: %s", name))
 	}
-	if err != nil {
-		return source.Response{}, source.Wrap(source.ErrorKindUpstream, fmt.Errorf("gcs attrs %s: %w", name, err))
-	}
-
-	reader, err := obj.NewReader(ctx)
 	if err != nil {
 		return source.Response{}, source.Wrap(source.ErrorKindUpstream, fmt.Errorf("gcs open %s: %w", name, err))
 	}
@@ -200,7 +207,7 @@ func (s *Source) Instance(ctx context.Context, ref source.InstanceRef) (source.R
 	return source.Response{
 		Body:          reader,
 		ContentType:   "application/dicom",
-		ContentLength: attrs.Size,
+		ContentLength: reader.Attrs.Size,
 		Filename:      ref.SOPInstanceUID + ".dcm",
 	}, nil
 }
@@ -211,7 +218,7 @@ func (s *Source) listObjects(ctx context.Context) ([]*storage.ObjectAttrs, error
 	it := s.bucket.Objects(ctx, &storage.Query{Prefix: s.prefix})
 	for {
 		attrs, err := it.Next()
-		if err == iterator.Done {
+		if errors.Is(err, iterator.Done) {
 			break
 		}
 		if err != nil {
