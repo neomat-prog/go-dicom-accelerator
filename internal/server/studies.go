@@ -11,8 +11,8 @@ import (
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
 
-// acceleratedInstanceHandler serves the requested instance and warms nearby
-// instances through the fetcher window.
+// acceleratedInstanceHandler serves the requested instance without waiting for
+// its neighbors, which are warmed in the background.
 func acceleratedInstanceHandler(lister source.StudyLister, fetcher *dicomfetch.Fetcher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		studyUID := r.PathValue("studyUID")
@@ -50,13 +50,7 @@ func acceleratedInstanceHandler(lister source.StudyLister, fetcher *dicomfetch.F
 			return
 		}
 
-		window, err := fetcher.FetchWindow(r.Context(), refs, center)
-		if err != nil {
-			writeSourceError(w, err)
-			return
-		}
-
-		instance, err := findFetchedInstance(window, instanceUID)
+		instance, err := fetcher.FetchAndWarm(r.Context(), refs, center)
 		if err != nil {
 			writeSourceError(w, err)
 			return
@@ -216,14 +210,4 @@ func findSeries(seriesList []source.SeriesInfo, seriesUID string) ([]source.Inst
 	}
 
 	return nil, source.Wrap(source.ErrorKindNotFound, fmt.Errorf("series %q not found", seriesUID))
-}
-
-func findFetchedInstance(instances []dicomfetch.FetchedInstance, instanceUID string) (dicomfetch.FetchedInstance, error) {
-	for _, instance := range instances {
-		if instance.Ref.SOPInstanceUID == instanceUID {
-			return instance, nil
-		}
-	}
-
-	return dicomfetch.FetchedInstance{}, source.Wrap(source.ErrorKindNotFound, fmt.Errorf("instance %q not found after fetch", instanceUID))
 }

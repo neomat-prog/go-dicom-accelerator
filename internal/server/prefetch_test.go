@@ -227,12 +227,43 @@ func TestPrefetchManager_SweepsExpiredJobs(t *testing.T) {
 	})
 }
 
-// blockingSource blocks every instance fetch until its context ends.
-type blockingSource struct {
-	*prefetchTestSource
+func TestInstanceRoute_RespondsBeforeNeighborsLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		base := newPrefetchTestSource("1.2.3", 1, 3)
+		base.series[0].SeriesInstanceUID = "1.2.3.1"
+		for i := range base.series[0].Instances {
+			base.series[0].Instances[i].Ref.SOPInstanceUID = "1.2.3.1." + twoDigitNumber(i+10)
+		}
+		src := &blockingSource{prefetchTestSource: base, allowSOP: "1.2.3.1.10"}
+		fetcher := dicomfetch.New(src, dicomfetch.Options{MaxConcurrency: 2, WindowAhead: 2, RequestTimeout: time.Minute})
+		mux := NewAcceleratedMux(src, "test", mockProber{}, src, fetcher, NewPrefetchManager(src, fetcher))
+
+		start := time.Now()
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/studies/1.2.3/series/1.2.3.1/instances/1.2.3.1.10", nil))
+
+		if w.Code != http.StatusOK || w.Body.String() != "1.2.3.1.10" {
+			t.Fatalf("got %d body=%q", w.Code, w.Body.String())
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("response waited %s for neighbors", elapsed)
+		}
+
+		time.Sleep(2 * time.Minute) // let the blocked neighbors time out
+	})
 }
 
-func (s *blockingSource) Instance(ctx context.Context, _ source.InstanceRef) (source.Response, error) {
+// blockingSource blocks every instance fetch except allowSOP until its context
+// ends.
+type blockingSource struct {
+	*prefetchTestSource
+	allowSOP string
+}
+
+func (s *blockingSource) Instance(ctx context.Context, ref source.InstanceRef) (source.Response, error) {
+	if ref.SOPInstanceUID == s.allowSOP {
+		return s.prefetchTestSource.Instance(ctx, ref)
+	}
 	<-ctx.Done()
 	return source.Response{}, ctx.Err()
 }

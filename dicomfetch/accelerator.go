@@ -15,6 +15,9 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// maxWarmingWindows bounds how many windows warm in the background at once.
+const maxWarmingWindows = 16
+
 type Options struct {
 	MaxConcurrency int
 	BatchSize      int
@@ -30,6 +33,7 @@ type Fetcher struct {
 
 	cache   *instanceCache
 	flights flightGroup
+	warming errgroup.Group // background window warms, see FetchAndWarm
 }
 
 type FetchedInstance struct {
@@ -62,11 +66,13 @@ func (o Options) Normalize() Options {
 
 func New(src source.Source, options Options) *Fetcher {
 	opts := options.Normalize()
-	return &Fetcher{
+	f := &Fetcher{
 		Source:  src,
 		Options: opts,
 		cache:   newInstanceCache(opts.MaxCacheBytes),
 	}
+	f.warming.SetLimit(maxWarmingWindows)
+	return f
 }
 
 // CacheSize returns the number of cached instances.
@@ -180,6 +186,43 @@ func (f *Fetcher) download(ctx context.Context, ref source.InstanceRef) (Fetched
 	return got, nil
 }
 
+// FetchAndWarm returns the instance at center as soon as it is available, then
+// warms the rest of its window in the background. Failures while warming are
+// logged and do not affect the result. Warming outlives ctx, and is skipped
+// when too many windows are already in progress.
+func (f *Fetcher) FetchAndWarm(ctx context.Context, refs []source.InstanceRef, center int) (FetchedInstance, error) {
+	if f == nil {
+		return FetchedInstance{}, errors.New("dicomfetch: nil fetcher")
+	}
+
+	window, err := SelectWindow(refs, center, f.Options.WindowBehind, f.Options.WindowAhead)
+	if err != nil {
+		return FetchedInstance{}, err
+	}
+
+	requested := refs[center]
+	instance, err := f.FetchInstance(ctx, requested)
+	if err != nil {
+		return FetchedInstance{}, err
+	}
+
+	neighbors := slices.DeleteFunc(window, func(ref source.InstanceRef) bool { return ref == requested })
+	warmCtx := context.WithoutCancel(ctx)
+	started := f.warming.TryGo(func() error {
+		if _, _, err := f.WarmSeries(warmCtx, neighbors); err != nil {
+			slog.WarnContext(warmCtx, "dicomfetch: warm window", "sop", requested.SOPInstanceUID, "error", err)
+		}
+		return nil
+	})
+	if !started {
+		slog.WarnContext(ctx, "dicomfetch: warm window skipped, too many in progress", "sop", requested.SOPInstanceUID)
+	}
+
+	return instance, nil
+}
+
+// FetchWindow fetches the window around center and returns all of it. It fails
+// if any instance fails. Use FetchAndWarm when only the center is needed now.
 func (f *Fetcher) FetchWindow(ctx context.Context, refs []source.InstanceRef, center int) ([]FetchedInstance, error) {
 	if f == nil {
 		return nil, errors.New("dicomfetch: nil fetcher")
