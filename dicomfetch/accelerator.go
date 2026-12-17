@@ -28,7 +28,8 @@ type Fetcher struct {
 	Source  source.Source
 	Options Options
 
-	cache *instanceCache
+	cache   *instanceCache
+	flights flightGroup
 }
 
 type FetchedInstance struct {
@@ -120,6 +121,8 @@ func SelectWindow(refs []source.InstanceRef, center, behind, ahead int) ([]sourc
 	return slices.Clone(refs[start:end]), nil
 }
 
+// FetchInstance returns one instance from the cache or the source. Concurrent
+// calls for the same instance share a single download.
 func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (FetchedInstance, error) {
 	if f == nil {
 		return FetchedInstance{}, errors.New("fetcher cannot be nil")
@@ -131,6 +134,18 @@ func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (Fe
 
 	if got, ok := f.cache.get(ref); ok {
 		slog.InfoContext(ctx, "dicomfetch: cache hit", "sop", ref.SOPInstanceUID, "bytes", len(got.Data))
+		return got, nil
+	}
+
+	return f.flights.do(ctx, ref, func(ctx context.Context) (FetchedInstance, error) {
+		return f.download(ctx, ref)
+	})
+}
+
+// download reads one instance from the source and caches it.
+func (f *Fetcher) download(ctx context.Context, ref source.InstanceRef) (FetchedInstance, error) {
+	// Another download may have finished after the caller checked the cache.
+	if got, ok := f.cache.get(ref); ok {
 		return got, nil
 	}
 
