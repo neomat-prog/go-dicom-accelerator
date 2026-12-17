@@ -252,6 +252,31 @@ func TestInstanceRoute_RespondsBeforeNeighborsLoad(t *testing.T) {
 	})
 }
 
+func TestStudiesRoute_StableOrder(t *testing.T) {
+	src := newPrefetchTestSource("1.2.1", 0, 0)
+	for _, studyUID := range []string{"1.2.3", "1.2.1", "1.2.5", "1.2.2", "1.2.4"} {
+		src.series = append(src.series, newPrefetchTestSource(studyUID, 1, 1).series...)
+	}
+
+	for range 20 {
+		w := httptest.NewRecorder()
+		studiesHandler(src)(w, httptest.NewRequest(http.MethodGet, "/studies", nil))
+
+		var studies []struct{ StudyInstanceUID string }
+		if err := json.NewDecoder(w.Body).Decode(&studies); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		if len(studies) != 5 {
+			t.Fatalf("expected 5 studies, got %d", len(studies))
+		}
+		for i, study := range studies {
+			if want := "1.2." + string(rune('1'+i)); study.StudyInstanceUID != want {
+				t.Fatalf("study %d: got %q, want %q", i, study.StudyInstanceUID, want)
+			}
+		}
+	}
+}
+
 type blockingSource struct {
 	*prefetchTestSource
 	allowSOP string

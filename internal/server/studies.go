@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/neomat-prog/go-dicom-gateway/dicomfetch"
@@ -80,21 +82,18 @@ func studiesHandler(lister source.StudyLister) http.HandlerFunc {
 			InstanceCount    int    `json:"instanceCount"`
 		}
 
-		studiesByUID := make(map[string]*studyResponse)
+		studiesByUID := make(map[string]studyResponse)
 		for _, series := range seriesList {
 			study := studiesByUID[series.StudyInstanceUID]
-			if study == nil {
-				study = &studyResponse{StudyInstanceUID: series.StudyInstanceUID}
-				studiesByUID[series.StudyInstanceUID] = study
-			}
-
+			study.StudyInstanceUID = series.StudyInstanceUID
 			study.SeriesCount++
 			study.InstanceCount += len(series.Instances)
+			studiesByUID[series.StudyInstanceUID] = study
 		}
 
 		resp := make([]studyResponse, 0, len(studiesByUID))
-		for _, study := range studiesByUID {
-			resp = append(resp, *study)
+		for _, uid := range slices.Sorted(maps.Keys(studiesByUID)) {
+			resp = append(resp, studiesByUID[uid])
 		}
 
 		w.Header().Set("Content-Type", "application/json")
