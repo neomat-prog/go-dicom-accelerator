@@ -172,11 +172,7 @@ func (s *Source) StudyMetadata(ctx context.Context, studyUID string) (source.Met
 		return source.Metadata{}, err
 	}
 	ref := instances[0].Ref
-	return source.Metadata{
-		StudyInstanceUID:  ref.StudyInstanceUID,
-		SeriesInstanceUID: ref.SeriesInstanceUID,
-		SOPInstanceUID:    ref.SOPInstanceUID,
-	}, nil
+	return source.Metadata(ref), nil
 }
 
 func (s *Source) Instance(ctx context.Context, ref source.InstanceRef) (source.Response, error) {
