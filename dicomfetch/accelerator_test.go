@@ -2,6 +2,7 @@ package dicomfetch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -182,6 +183,81 @@ func TestFetchSeries_FetchesAllInstancesAndUsesCache(t *testing.T) {
 	if src.callCount() != len(refs) {
 		t.Fatalf("expected cached second series fetch to avoid extra calls, got %d", src.callCount())
 	}
+}
+
+func TestWarmSeries_ContinuesPastFailures(t *testing.T) {
+	src := &failingSource{failSOP: "instance-01"}
+	fetcher := New(src, Options{MaxConcurrency: 2})
+
+	_, completed, err := fetcher.WarmSeries(t.Context(), testRefs(4))
+	if !errors.Is(err, errFetch) {
+		t.Fatalf("expected source error, got %v", err)
+	}
+	if completed != 3 {
+		t.Fatalf("expected 3 completed instances, got %d", completed)
+	}
+}
+
+func TestFetch_CanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	src := &trackingSource{}
+	fetcher := New(src, Options{MaxConcurrency: 2})
+
+	if _, err := fetcher.FetchSeries(ctx, testRefs(4)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FetchSeries: expected context.Canceled, got %v", err)
+	}
+	if _, _, err := fetcher.WarmSeries(ctx, testRefs(4)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WarmSeries: expected context.Canceled, got %v", err)
+	}
+	if src.callCount() != 0 {
+		t.Fatalf("expected no source calls, got %d", src.callCount())
+	}
+}
+
+func TestFetchSeries_ReturnsSourceError(t *testing.T) {
+	src := &failingSource{failSOP: "instance-01"}
+	fetcher := New(src, Options{MaxConcurrency: 2})
+
+	if _, err := fetcher.FetchSeries(t.Context(), testRefs(8)); !errors.Is(err, errFetch) {
+		t.Fatalf("expected source error, got %v", err)
+	}
+}
+
+func TestCache_EvictsLeastRecentlyUsed(t *testing.T) {
+	src := &trackingSource{}
+	// Each test instance is 11 bytes, so two fit.
+	fetcher := New(src, Options{MaxCacheBytes: 22})
+	refs := testRefs(3)
+
+	// Touch 0 before adding 2, making 1 the eviction candidate.
+	for _, i := range []int{0, 1, 0, 2, 0} {
+		if _, err := fetcher.FetchInstance(t.Context(), refs[i]); err != nil {
+			t.Fatalf("FetchInstance returned error: %v", err)
+		}
+	}
+
+	if src.callCount() != 3 {
+		t.Fatalf("expected 3 source calls, got %d", src.callCount())
+	}
+	if fetcher.CacheSize() != 2 || fetcher.CacheBytes() != 22 {
+		t.Fatalf("expected 2 entries and 22 bytes, got %d and %d", fetcher.CacheSize(), fetcher.CacheBytes())
+	}
+}
+
+var errFetch = errors.New("fetch failed")
+
+// failingSource fails fetches of one instance.
+type failingSource struct {
+	trackingSource
+	failSOP string
+}
+
+func (s *failingSource) Instance(ctx context.Context, ref source.InstanceRef) (source.Response, error) {
+	if ref.SOPInstanceUID == s.failSOP {
+		return source.Response{}, errFetch
+	}
+	return s.trackingSource.Instance(ctx, ref)
 }
 
 type trackingSource struct {

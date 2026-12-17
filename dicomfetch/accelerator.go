@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/neomat-prog/go-dicom-gateway/source"
+	"golang.org/x/sync/errgroup"
 )
 
 type Options struct {
@@ -46,25 +48,14 @@ func DefaultOptions() Options {
 	}
 }
 
+// Normalize clamps out-of-range options to usable values.
 func (o Options) Normalize() Options {
-	if o.MaxConcurrency <= 0 {
-		o.MaxConcurrency = 1
-	}
-	if o.BatchSize < 0 {
-		o.BatchSize = 0
-	}
-	if o.WindowAhead < 0 {
-		o.WindowAhead = 0
-	}
-	if o.WindowBehind < 0 {
-		o.WindowBehind = 0
-	}
-	if o.RequestTimeout < 0 {
-		o.RequestTimeout = 0
-	}
-	if o.MaxCacheBytes < 0 {
-		o.MaxCacheBytes = 0
-	}
+	o.MaxConcurrency = max(o.MaxConcurrency, 1)
+	o.BatchSize = max(o.BatchSize, 0)
+	o.WindowAhead = max(o.WindowAhead, 0)
+	o.WindowBehind = max(o.WindowBehind, 0)
+	o.RequestTimeout = max(o.RequestTimeout, 0)
+	o.MaxCacheBytes = max(o.MaxCacheBytes, 0)
 	return o
 }
 
@@ -101,17 +92,12 @@ func (i FetchedInstance) Response() source.Response {
 	}
 }
 
-/*
-Example usage:
-	refs:   0 1 2 3 4 5 6 7 8 9
-	center: 4
-	behind: 2
-	ahead:  3
-
-	result: 2 3 4 5 6 7
-*/
-
-func SelectWindow(refs []source.InstanceRef, center int, behind int, ahead int) ([]source.InstanceRef, error) {
+// SelectWindow returns a copy of the refs around center, clamped to the bounds
+// of refs.
+//
+// For example, with ten refs, center 4, behind 2 and ahead 3, it returns the
+// refs at indexes 2 through 7.
+func SelectWindow(refs []source.InstanceRef, center, behind, ahead int) ([]source.InstanceRef, error) {
 	if len(refs) == 0 {
 		return nil, errors.New("refs cannot be empty")
 	}
@@ -128,22 +114,10 @@ func SelectWindow(refs []source.InstanceRef, center int, behind int, ahead int) 
 		return nil, errors.New("ahead cannot be negative")
 	}
 
-	start := center - behind
+	start := max(center-behind, 0)
+	end := min(center+ahead+1, len(refs))
 
-	if start < 0 {
-		start = 0
-	}
-
-	end := center + ahead + 1
-
-	if end > len(refs) {
-		end = len(refs)
-	}
-
-	window := make([]source.InstanceRef, end-start)
-	copy(window, refs[start:end])
-
-	return window, nil
+	return slices.Clone(refs[start:end]), nil
 }
 
 func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (FetchedInstance, error) {
@@ -155,8 +129,8 @@ func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (Fe
 		return FetchedInstance{}, errors.New("fetcher source cannot be nil")
 	}
 
-	if got, ok := f.getCached(ref); ok {
-		log.Printf("dicomfetch: cache hit sop=%s bytes=%d", ref.SOPInstanceUID, len(got.Data))
+	if got, ok := f.cache.get(ref); ok {
+		slog.InfoContext(ctx, "dicomfetch: cache hit", "sop", ref.SOPInstanceUID, "bytes", len(got.Data))
 		return got, nil
 	}
 
@@ -166,7 +140,7 @@ func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (Fe
 		defer cancel()
 	}
 
-	log.Printf("dicomfetch: cache miss sop=%s", ref.SOPInstanceUID)
+	slog.InfoContext(ctx, "dicomfetch: cache miss", "sop", ref.SOPInstanceUID)
 
 	resp, err := f.Source.Instance(ctx, ref)
 	if err != nil {
@@ -186,8 +160,8 @@ func (f *Fetcher) FetchInstance(ctx context.Context, ref source.InstanceRef) (Fe
 		Data:        data,
 	}
 
-	f.setCached(got)
-	log.Printf("dicomfetch: fetched sop=%s bytes=%d", got.Ref.SOPInstanceUID, len(got.Data))
+	f.cache.put(got)
+	slog.InfoContext(ctx, "dicomfetch: fetched", "sop", ref.SOPInstanceUID, "bytes", len(got.Data))
 	return got, nil
 }
 
@@ -197,18 +171,16 @@ func (f *Fetcher) FetchWindow(ctx context.Context, refs []source.InstanceRef, ce
 	}
 
 	window, err := SelectWindow(refs, center, f.Options.WindowBehind, f.Options.WindowAhead)
-
 	if err != nil {
 		return nil, err
 	}
 
-	log.Printf(
-		"dicomfetch: fetch window center=%d window=%d behind=%d ahead=%d concurrency=%d",
-		center,
-		len(window),
-		f.Options.WindowBehind,
-		f.Options.WindowAhead,
-		f.Options.MaxConcurrency,
+	slog.InfoContext(ctx, "dicomfetch: fetch window",
+		"center", center,
+		"window", len(window),
+		"behind", f.Options.WindowBehind,
+		"ahead", f.Options.WindowAhead,
+		"concurrency", f.Options.MaxConcurrency,
 	)
 
 	return f.fetchRefs(ctx, window, "window")
@@ -223,59 +195,54 @@ func (f *Fetcher) FetchSeries(ctx context.Context, refs []source.InstanceRef) ([
 		return []FetchedInstance{}, nil
 	}
 
-	log.Printf(
-		"dicomfetch: fetch series series=%s instances=%d concurrency=%d",
-		refs[0].SeriesInstanceUID,
-		len(refs),
-		f.Options.MaxConcurrency,
+	slog.InfoContext(ctx, "dicomfetch: fetch series",
+		"series", refs[0].SeriesInstanceUID,
+		"instances", len(refs),
+		"concurrency", f.Options.MaxConcurrency,
 	)
 
 	return f.fetchRefs(ctx, refs, "series")
 }
 
 // WarmSeries fetches refs into cache and returns loaded bytes and completed
-// instance count.
+// instance count. Individual failures do not stop the remaining fetches; they
+// are joined into the returned error. Canceling ctx stops scheduling new ones.
 func (f *Fetcher) WarmSeries(ctx context.Context, refs []source.InstanceRef) (int64, int, error) {
 	if f == nil {
 		return 0, 0, errors.New("dicomfetch: nil fetcher")
 	}
-	if len(refs) == 0 {
-		return 0, 0, nil
-	}
 
-	sem := make(chan struct{}, f.Options.MaxConcurrency)
+	var (
+		g           errgroup.Group
+		mu          sync.Mutex
+		errs        []error
+		bytesLoaded int64
+		completed   int
+	)
+	g.SetLimit(f.Options.MaxConcurrency)
 
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var errs []error
-	var bytesLoaded int64
-	var completed int
-
-outer:
+	var stopped error
 	for _, ref := range refs {
-		select {
-		case <-ctx.Done():
-			break outer
-		case sem <- struct{}{}:
+		if stopped = ctx.Err(); stopped != nil {
+			break
 		}
-		wg.Add(1)
-		go func(ref source.InstanceRef) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			fi, err := f.FetchInstance(ctx, ref)
+		g.Go(func() error {
+			instance, err := f.FetchInstance(ctx, ref)
+
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
 				errs = append(errs, fmt.Errorf("warm instance %q: %w", ref.SOPInstanceUID, err))
-				return
+				return nil // keep warming the rest
 			}
-			bytesLoaded += int64(len(fi.Data))
-			fi.Data = nil // cache already holds its clone
+			bytesLoaded += int64(len(instance.Data))
 			completed++
-		}(ref)
+			return nil
+		})
 	}
-	wg.Wait()
-	return bytesLoaded, completed, errors.Join(errs...)
+	_ = g.Wait() // failures are collected in errs
+
+	return bytesLoaded, completed, errors.Join(append(errs, stopped)...)
 }
 
 // ReadAllAndClose reads resp.Body and always closes it.
@@ -288,75 +255,39 @@ func ReadAllAndClose(resp source.Response) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
+// fetchRefs fetches refs concurrently, preserving order. The first failure
+// cancels the remaining fetches and is returned.
 func (f *Fetcher) fetchRefs(ctx context.Context, refs []source.InstanceRef, label string) ([]FetchedInstance, error) {
-	if f == nil {
-		return nil, errors.New("dicomfetch: nil fetcher")
-	}
-
-	if len(refs) == 0 {
-		return []FetchedInstance{}, nil
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	instances := make([]FetchedInstance, len(refs))
-	sem := make(chan struct{}, f.Options.MaxConcurrency)
 
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var errs []error
-outer:
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(f.Options.MaxConcurrency)
+
 	for i, ref := range refs {
-		select {
-		case <-ctx.Done():
-			break outer
-		case sem <- struct{}{}:
+		if gctx.Err() != nil {
+			break
 		}
-		wg.Add(1)
+		g.Go(func() error {
+			slog.InfoContext(gctx, "dicomfetch: fetch start", "label", label, "index", i, "sop", ref.SOPInstanceUID)
 
-		go func(i int, ref source.InstanceRef) {
-			defer wg.Done()
-			defer func() { <-sem }()
-
-			log.Printf("dicomfetch: %s fetch start index=%d sop=%s", label, i, ref.SOPInstanceUID)
-
-			instance, err := f.FetchInstance(ctx, ref)
+			instance, err := f.FetchInstance(gctx, ref)
 			if err != nil {
-				mu.Lock()
-				errs = append(errs, fmt.Errorf("fetch instance %q: %w", ref.SOPInstanceUID, err))
-				mu.Unlock()
-
-				cancel()
-				return
+				return fmt.Errorf("fetch instance %q: %w", ref.SOPInstanceUID, err)
 			}
 
-			log.Printf("dicomfetch: %s fetch done index=%d sop=%s bytes=%d", label, i, instance.Ref.SOPInstanceUID, len(instance.Data))
+			slog.InfoContext(gctx, "dicomfetch: fetch done", "label", label, "index", i, "sop", ref.SOPInstanceUID, "bytes", len(instance.Data))
 			instances[i] = instance
-		}(i, ref)
+			return nil
+		})
 	}
 
-	wg.Wait()
-
-	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
-
+	// The loop may have stopped early because the caller's context ended.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	return instances, nil
-}
-
-func (f *Fetcher) getCached(ref source.InstanceRef) (FetchedInstance, bool) {
-	return f.cache.get(cacheKey(ref))
-}
-
-func (f *Fetcher) setCached(instance FetchedInstance) {
-	f.cache.put(cacheKey(instance.Ref), instance)
-}
-
-func cacheKey(ref source.InstanceRef) string {
-	return ref.StudyInstanceUID + "\x00" + ref.SeriesInstanceUID + "\x00" + ref.SOPInstanceUID
 }
