@@ -1,30 +1,12 @@
 package server
 
 import (
-	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
 
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
-
-func dicomMetadataHandler(src source.Source) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		metadata, err := src.StudyMetadata(r.Context(), "")
-		if err != nil {
-			writeSourceError(w, err)
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-
-		if err := json.NewEncoder(w).Encode(metadata); err != nil {
-			http.Error(w, "failed to encode metadata", http.StatusInternalServerError)
-			return
-		}
-	}
-}
 
 func dicomHandler(src source.Source) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
