@@ -6,7 +6,6 @@ import (
 	"strings"
 )
 
-// SortSeriesList orders series by SeriesInstanceUID.
 func SortSeriesList(seriesList []SeriesInfo) {
 	slices.SortStableFunc(seriesList, func(a, b SeriesInfo) int {
 		return cmp.Compare(a.SeriesInstanceUID, b.SeriesInstanceUID)
@@ -30,7 +29,6 @@ func SortInstanceInfos(instances []InstanceInfo) {
 	})
 }
 
-// compareUIDs compares UIDs component by component.
 func compareUIDs(a, b string) int {
 	return cmp.Or(
 		slices.CompareFunc(strings.Split(a, "."), strings.Split(b, "."), compareUIDComponents),
@@ -38,9 +36,8 @@ func compareUIDs(a, b string) int {
 	)
 }
 
-// compareUIDComponents orders numeric components by value, before any
-// non-numeric ones. Components can exceed 64 bits, so they are compared as
-// digit strings: without leading zeros, the longer number is the larger.
+// compareUIDComponents compares digit strings because components can exceed 64
+// bits. Non-numeric components sort last.
 func compareUIDComponents(a, b string) int {
 	aNumeric, bNumeric := isDigits(a), isDigits(b)
 	switch {

@@ -78,8 +78,6 @@ func TestFetchInstance_ReadsBodyClosesBackendAndCaches(t *testing.T) {
 		t.Fatalf("expected backend body to be closed once, got %d", src.closeCount())
 	}
 
-	// Data is treated as immutable and shared with the cache; callers must
-	// not mutate it. A second fetch is served from cache.
 	second, err := fetcher.FetchInstance(context.Background(), ref)
 	if err != nil {
 		t.Fatalf("FetchInstance returned error from cache: %v", err)
@@ -230,7 +228,6 @@ func TestCache_EvictsLeastRecentlyUsed(t *testing.T) {
 	fetcher := New(src, Options{MaxCacheBytes: 22})
 	refs := testRefs(3)
 
-	// Touch 0 before adding 2, making 1 the eviction candidate.
 	for _, i := range []int{0, 1, 0, 2, 0} {
 		if _, err := fetcher.FetchInstance(t.Context(), refs[i]); err != nil {
 			t.Fatalf("FetchInstance returned error: %v", err)
@@ -247,7 +244,6 @@ func TestCache_EvictsLeastRecentlyUsed(t *testing.T) {
 
 var errFetch = errors.New("fetch failed")
 
-// failingSource fails fetches of one instance.
 type failingSource struct {
 	trackingSource
 	failSOP string

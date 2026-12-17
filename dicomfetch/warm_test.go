@@ -26,7 +26,7 @@ func TestFetchAndWarm_DoesNotWaitForNeighbors(t *testing.T) {
 			t.Fatalf("got %q, want instance-04", got.Ref.SOPInstanceUID)
 		}
 
-		cancel() // warming must survive the end of the request
+		cancel()
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
 		if size := fetcher.CacheSize(); size != 4 {

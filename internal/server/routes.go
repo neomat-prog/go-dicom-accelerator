@@ -7,7 +7,6 @@ import (
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
 
-// NewMux registers the base HTTP routes exposed by the application.
 func NewMux(src source.Source, sourceType string, prober source.Prober, fetcher *dicomfetch.Fetcher) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", healthHandler(sourceType, prober, fetcher))
@@ -16,8 +15,6 @@ func NewMux(src source.Source, sourceType string, prober source.Prober, fetcher 
 	return mux
 }
 
-// NewAcceleratedMux registers study browsing, accelerated instance retrieval,
-// and prefetch routes in addition to the base routes.
 func NewAcceleratedMux(src source.Source, sourceType string, prober source.Prober, lister source.StudyLister, fetcher *dicomfetch.Fetcher, prefetcher *PrefetchManager) *http.ServeMux {
 	mux := NewMux(src, sourceType, prober, fetcher)
 

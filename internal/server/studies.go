@@ -11,8 +11,6 @@ import (
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
 
-// acceleratedInstanceHandler serves the requested instance without waiting for
-// its neighbors, which are warmed in the background.
 func acceleratedInstanceHandler(lister source.StudyLister, fetcher *dicomfetch.Fetcher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		studyUID := r.PathValue("studyUID")
@@ -68,7 +66,6 @@ func acceleratedInstanceHandler(lister source.StudyLister, fetcher *dicomfetch.F
 	}
 }
 
-// studiesHandler summarizes discovered studies.
 func studiesHandler(lister source.StudyLister) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		seriesList, err := lister.StudySeries(r.Context(), "")
@@ -106,7 +103,6 @@ func studiesHandler(lister source.StudyLister) http.HandlerFunc {
 	}
 }
 
-// studySeriesHandler lists series for one study.
 func studySeriesHandler(lister source.StudyLister) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		studyUID := r.PathValue("studyUID")
@@ -142,7 +138,6 @@ func studySeriesHandler(lister source.StudyLister) http.HandlerFunc {
 	}
 }
 
-// seriesInstancesHandler lists instances for one study series.
 func seriesInstancesHandler(lister source.StudyLister) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		studyUID := r.PathValue("studyUID")
@@ -189,8 +184,7 @@ func seriesInstancesHandler(lister source.StudyLister) http.HandlerFunc {
 	}
 }
 
-// requireUIDs rejects the request with 400 if any path UID is not a valid
-// DICOM UID. Returns false when a response has already been written.
+// requireUIDs returns false when it has already written an error response.
 func requireUIDs(w http.ResponseWriter, uids ...string) bool {
 	for _, uid := range uids {
 		if !source.ValidUID(uid) {

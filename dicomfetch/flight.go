@@ -7,25 +7,22 @@ import (
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
 
-// flightGroup shares one in-progress download between concurrent callers that
-// want the same instance. Unlike singleflight, a caller can leave early, and
-// the download is canceled only once every caller has left.
+// flightGroup is like singleflight, but a download is canceled once every
+// caller waiting for it has left.
 type flightGroup struct {
 	mu      sync.Mutex
 	flights map[source.InstanceRef]*flight
 }
 
 type flight struct {
-	waiters int // guarded by flightGroup.mu
+	waiters int
 	cancel  context.CancelFunc
-	done    chan struct{} // closed once instance and err are set
+	done    chan struct{}
 
 	instance FetchedInstance
 	err      error
 }
 
-// do returns the result of fn for ref, joining a running call if there is one.
-// The context passed to fn keeps ctx's values but not its cancellation.
 func (g *flightGroup) do(ctx context.Context, ref source.InstanceRef, fn func(context.Context) (FetchedInstance, error)) (FetchedInstance, error) {
 	if err := ctx.Err(); err != nil {
 		return FetchedInstance{}, err
@@ -61,8 +58,7 @@ func (g *flightGroup) do(ctx context.Context, ref source.InstanceRef, fn func(co
 		defer g.mu.Unlock()
 		fl.waiters--
 		if fl.waiters == 0 {
-			// Forget it now so that a new caller starts a fresh download
-			// instead of joining a canceled one.
+			// New callers must not join a canceled download.
 			fl.cancel()
 			g.forgetLocked(ref, fl)
 		}

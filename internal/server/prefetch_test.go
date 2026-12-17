@@ -164,7 +164,6 @@ func TestPrefetchManager_DeleteCancelsRunningJob(t *testing.T) {
 		batches := 0
 		manager.onBatchStart = func(int, []source.SeriesInfo) { batches++ }
 
-		// Ending the request must not end the job it started.
 		reqCtx, endRequest := context.WithCancel(t.Context())
 		job, err := manager.Start(reqCtx, "1.2.840.10001", PrefetchRequest{SeriesBatchSize: 1})
 		if err != nil {
@@ -253,8 +252,6 @@ func TestInstanceRoute_RespondsBeforeNeighborsLoad(t *testing.T) {
 	})
 }
 
-// blockingSource blocks every instance fetch except allowSOP until its context
-// ends.
 type blockingSource struct {
 	*prefetchTestSource
 	allowSOP string

@@ -17,7 +17,6 @@ import (
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
 
-// PrefetchStatus is the lifecycle state of a prefetch job.
 type PrefetchStatus string
 
 const (
@@ -31,7 +30,6 @@ const (
 	defaultJobTTL          = 10 * time.Minute
 )
 
-// PrefetchManager runs and tracks background prefetch jobs.
 type PrefetchManager struct {
 	lister       source.StudyLister
 	fetcher      *dicomfetch.Fetcher
@@ -43,15 +41,13 @@ type PrefetchManager struct {
 	jobs   map[string]*trackedJob
 }
 
-// trackedJob is the manager's internal state for one job, guarded by
-// PrefetchManager.mu.
+// trackedJob is guarded by PrefetchManager.mu.
 type trackedJob struct {
 	PrefetchJob
 	cancel     context.CancelFunc
 	finishedAt time.Time // zero while running
 }
 
-// PrefetchJob is a snapshot of a prefetch job's progress.
 type PrefetchJob struct {
 	JobID              string         `json:"jobId"`
 	StudyInstanceUID   string         `json:"studyInstanceUID"`
@@ -85,7 +81,6 @@ func NewPrefetchManager(lister source.StudyLister, fetcher *dicomfetch.Fetcher) 
 	}
 }
 
-// Start creates a prefetch job for a study and starts it in the background.
 func (m *PrefetchManager) Start(ctx context.Context, studyUID string, req PrefetchRequest) (PrefetchJob, error) {
 	if m == nil || m.lister == nil || m.fetcher == nil {
 		return PrefetchJob{}, errors.New("prefetch manager is not configured")
@@ -129,7 +124,6 @@ func (m *PrefetchManager) Start(ctx context.Context, studyUID string, req Prefet
 	return job, nil
 }
 
-// Status returns a snapshot of one prefetch job.
 func (m *PrefetchManager) Status(jobID string) (PrefetchJob, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -144,7 +138,6 @@ func (m *PrefetchManager) Status(jobID string) (PrefetchJob, error) {
 	return snapshot, nil
 }
 
-// Delete cancels and removes one tracked prefetch job.
 func (m *PrefetchManager) Delete(jobID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -158,7 +151,6 @@ func (m *PrefetchManager) Delete(jobID string) error {
 	return nil
 }
 
-// sweepLocked removes finished jobs older than jobTTL.
 func (m *PrefetchManager) sweepLocked() {
 	if m.jobTTL <= 0 {
 		return
@@ -168,7 +160,6 @@ func (m *PrefetchManager) sweepLocked() {
 	})
 }
 
-// prefetchHandler starts a background prefetch job for a study.
 func prefetchHandler(manager *PrefetchManager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		studyUID := r.PathValue("studyUID")
@@ -201,7 +192,6 @@ func prefetchHandler(manager *PrefetchManager) http.HandlerFunc {
 	}
 }
 
-// prefetchStatusHandler returns the latest status for a prefetch job.
 func prefetchStatusHandler(manager *PrefetchManager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		job, err := manager.Status(r.PathValue("jobID"))
@@ -216,7 +206,6 @@ func prefetchStatusHandler(manager *PrefetchManager) http.HandlerFunc {
 	}
 }
 
-// prefetchDeleteHandler cancels and removes a prefetch job.
 func prefetchDeleteHandler(manager *PrefetchManager) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if err := manager.Delete(r.PathValue("jobID")); err != nil {
@@ -227,7 +216,6 @@ func prefetchDeleteHandler(manager *PrefetchManager) http.HandlerFunc {
 	}
 }
 
-// run prefetches seriesList batch by batch. batchSize must be positive.
 func (m *PrefetchManager) run(ctx context.Context, jobID string, seriesList []source.SeriesInfo, batchSize int) {
 	defer m.finish(jobID)
 
@@ -269,7 +257,6 @@ func (m *PrefetchManager) prefetchSeries(ctx context.Context, jobID string, seri
 	})
 }
 
-// finish records the final status of a job and releases its context.
 func (m *PrefetchManager) finish(jobID string) {
 	m.update(jobID, func(job *trackedJob) {
 		job.cancel()
@@ -281,8 +268,7 @@ func (m *PrefetchManager) finish(jobID string) {
 	})
 }
 
-// update applies fn to a job under the lock. It is a no-op when the job has
-// been deleted.
+// update is a no-op when the job has been deleted.
 func (m *PrefetchManager) update(jobID string, fn func(*trackedJob)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

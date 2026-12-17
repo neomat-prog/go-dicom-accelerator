@@ -18,7 +18,6 @@ func NewLocal(dicomFilePath string) *LocalSource {
 	return &LocalSource{DICOMFilePath: dicomFilePath}
 }
 
-// StudyMetadata reads the DICOM identifiers from the configured file.
 func (s *LocalSource) StudyMetadata(ctx context.Context, studyUID string) (Metadata, error) {
 	if err := ctx.Err(); err != nil {
 		return Metadata{}, err
@@ -35,7 +34,6 @@ func (s *LocalSource) StudyMetadata(ctx context.Context, studyUID string) (Metad
 	return metadata, nil
 }
 
-// Instance opens the configured DICOM file when ref matches its identifiers.
 func (s *LocalSource) Instance(ctx context.Context, ref InstanceRef) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, err

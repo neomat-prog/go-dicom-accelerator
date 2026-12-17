@@ -10,7 +10,6 @@ import (
 	"github.com/neomat-prog/go-dicom-gateway/source"
 )
 
-// slowNeighborSource answers fastSOP at once and everything else after delay.
 type slowNeighborSource struct {
 	trackingSource
 	fastSOP string
@@ -34,7 +33,6 @@ func TestFetchInstance_SharesDownload(t *testing.T) {
 		fetcher := New(src, Options{})
 		ref := testRefs(1)[0]
 
-		// The caller that starts the download leaves; the other still gets it.
 		leaving, leave := context.WithCancel(t.Context())
 		errs := make(chan error, 2)
 		go func() {
@@ -77,7 +75,6 @@ func TestFetchInstance_CancelsAbandonedDownload(t *testing.T) {
 			t.Fatalf("expected abandoned download to stop")
 		}
 
-		// A later caller starts over.
 		if _, err := fetcher.FetchInstance(t.Context(), ref); err != nil {
 			t.Fatalf("retry returned error: %v", err)
 		}
