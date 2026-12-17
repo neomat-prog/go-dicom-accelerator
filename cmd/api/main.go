@@ -8,7 +8,7 @@ import (
 
 	"github.com/neomat-prog/go-dicom-gateway/dicomfetch"
 	"github.com/neomat-prog/go-dicom-gateway/internal/config"
-	"github.com/neomat-prog/go-dicom-gateway/internal/httpapi"
+	server "github.com/neomat-prog/go-dicom-gateway/internal/server"
 	"github.com/neomat-prog/go-dicom-gateway/source"
 	gcssource "github.com/neomat-prog/go-dicom-gateway/source/gcs"
 )
@@ -44,11 +44,11 @@ func main() {
 		}
 	}
 
-	prefetcher := httpapi.NewPrefetchManager(lister, fetcher)
+	prefetcher := server.NewPrefetchManager(lister, fetcher)
 
 	server := &http.Server{
 		Addr:    cfg.ServerAddr,
-		Handler: httpapi.NewAcceleratedMux(src, cfg.SourceType, prober, lister, fetcher, prefetcher),
+		Handler: server.NewAcceleratedMux(src, cfg.SourceType, prober, lister, fetcher, prefetcher),
 	}
 
 	log.Println("Starting server on", cfg.ServerAddr)

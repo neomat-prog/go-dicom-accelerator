@@ -20,10 +20,10 @@ jobs:
       - name: Build binaries
         run: |
           mkdir -p dist
-          GOOS=linux   GOARCH=amd64 go build -ldflags "-X main.version=${{ github.ref_name }}" -o dist/server-linux-amd64   ./cmd/server
-          GOOS=darwin  GOARCH=amd64 go build -ldflags "-X main.version=${{ github.ref_name }}" -o dist/server-darwin-amd64  ./cmd/server
-          GOOS=darwin  GOARCH=arm64 go build -ldflags "-X main.version=${{ github.ref_name }}" -o dist/server-darwin-arm64  ./cmd/server
-          GOOS=windows GOARCH=amd64 go build -ldflags "-X main.version=${{ github.ref_name }}" -o dist/server-windows-amd64.exe ./cmd/server
+          GOOS=linux   GOARCH=amd64 go build -ldflags "-X main.version=${{ github.ref_name }}" -o dist/server-linux-amd64   ./cmd/api
+          GOOS=darwin  GOARCH=amd64 go build -ldflags "-X main.version=${{ github.ref_name }}" -o dist/server-darwin-amd64  ./cmd/api
+          GOOS=darwin  GOARCH=arm64 go build -ldflags "-X main.version=${{ github.ref_name }}" -o dist/server-darwin-arm64  ./cmd/api
+          GOOS=windows GOARCH=amd64 go build -ldflags "-X main.version=${{ github.ref_name }}" -o dist/server-windows-amd64.exe ./cmd/api
 
       - uses: softprops/action-gh-release@v2
         with:

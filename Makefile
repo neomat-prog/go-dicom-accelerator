@@ -2,20 +2,20 @@
 
 GO      ?= go
 PKG     := ./...
-SERVER  := ./cmd/server
+API     := ./cmd/api
 VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS := -ldflags "-X main.version=$(VERSION)"
 
 all: test build
 
 run:
-	$(GO) run $(SERVER)
+	$(GO) run $(API)
 
 test:
 	$(GO) test $(PKG)
 
 build:
-	$(GO) build $(LDFLAGS) -o server $(SERVER)
+	$(GO) build $(LDFLAGS) -o bin/api $(API)
 
 fmt:
 	$(GO) fmt $(PKG)
